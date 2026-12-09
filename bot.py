@@ -6,6 +6,7 @@ Gerekli secret'lar: TELEGRAM_TOKEN, TELEGRAM_CHAT_ID, GEMINI_API_KEY
 """
 import os
 import html
+import time
 import json
 import re
 import urllib.parse
@@ -16,7 +17,7 @@ import requests
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-GEMINI_MODELS = [m for m in [os.environ.get("GEMINI_MODEL"), "gemini-4-hydrogen", "gemini-flash-latest", "gemini-2.5-flash"] if m]
+GEMINI_MODELS = [m for m in [os.environ.get("GEMINI_MODEL"), "gemini-4-hydrogen", "gemini-flash-latest", "gemini-flash-lite-latest"] if m]
 
 UA = {"User-Agent": "bakruu-tweet-bot/1.0 (personal daily digest)"}
 
@@ -112,24 +113,41 @@ def fmt(items):
 
 
 def ask_gemini(prompt):
-    last_err = None
+    errors = []
     for model in GEMINI_MODELS:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        try:
-            r = requests.post(
-                url,
-                headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
-                json={"contents": [{"parts": [{"text": prompt}]}],
-                      "generationConfig": {"temperature": 1.0}},
-                timeout=90,
-            )
-            r.raise_for_status()
-            data = r.json()
-            return data["candidates"][0]["content"]["parts"][0]["text"].strip()
-        except Exception as e:
-            last_err = f"{model}: {e}"
-            print(f"[uyarı] Gemini hatası {last_err}")
-    return f"⚠️ Taslaklar yazılamadı ({last_err}). Gündem yukarıda."
+        for attempt in range(3):
+            try:
+                r = requests.post(
+                    url,
+                    headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
+                    json={"contents": [{"parts": [{"text": prompt}]}],
+                          "generationConfig": {"temperature": 1.0}},
+                    timeout=180,
+                )
+                if r.status_code == 404:
+                    errors.append(f"{model}: model bulunamadı")
+                    break  # sonraki modele geç
+                if r.status_code in (429, 500, 503):
+                    wait = 30 * (attempt + 1)
+                    print(f"[uyarı] {model} {r.status_code}, {wait}s bekleniyor: {r.text[:200]}")
+                    errors.append(f"{model}: {r.status_code}")
+                    time.sleep(wait)
+                    continue
+                r.raise_for_status()
+                data = r.json()
+                parts = data["candidates"][0]["content"]["parts"]
+                text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+                if text:
+                    print(f"[bilgi] Gemini modeli: {model}")
+                    return text
+                errors.append(f"{model}: boş cevap")
+                break
+            except Exception as e:
+                errors.append(f"{model}: {e}")
+                print(f"[uyarı] Gemini hatası {model}: {e}")
+                break
+    return None
 
 
 def send(text, html_mode=False):
@@ -170,6 +188,8 @@ def turkish_headlines(items):
         return []
     titles = "\n".join(f"{n+1}. {i['title']}" for n, i in enumerate(items))
     raw = ask_gemini(HEADLINE_PROMPT.format(titles=titles))
+    if not raw:
+        return [i["title"] for i in items]
     try:
         raw = raw[raw.index("["): raw.rindex("]") + 1]
         out = json.loads(raw)
@@ -195,6 +215,10 @@ def section(emoji, name, items, heads):
 def main():
     w40k, gaming, tech = collect()
 
+    # Önce taslaklar (en önemli kısım), sonra başlıklar
+    drafts = ask_gemini(PROMPT.format(w40k=fmt(w40k), gaming=fmt(gaming), tech=fmt(tech)))
+    time.sleep(15)  # ücretsiz katmanın dakikalık sınırına takılmamak için
+
     all_items = w40k + gaming + tech
     heads = turkish_headlines(all_items)
     a, b = len(w40k), len(w40k) + len(gaming)
@@ -206,7 +230,8 @@ def main():
     ]
     send("\n\n".join(p for p in parts if p), html_mode=True)
 
-    drafts = ask_gemini(PROMPT.format(w40k=fmt(w40k), gaming=fmt(gaming), tech=fmt(tech)))
+    if not drafts:
+        drafts = "⚠️ Taslaklar bugün yazılamadı (Gemini cevap vermedi). Ayrıntı GitHub Actions loglarında."
     send("✍️ BUGÜNÜN TWEET TASLAKLARI\n\n" + drafts)
 
 
