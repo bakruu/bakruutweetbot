@@ -6,6 +6,7 @@ Gerekli secret'lar: TELEGRAM_TOKEN, TELEGRAM_CHAT_ID, GEMINI_API_KEY
 """
 import os
 import html
+import json
 import re
 import urllib.parse
 
@@ -41,8 +42,12 @@ def feed_items(url, n, source):
     items = []
     for entry in feed.entries[:n]:
         title = html.unescape(re.sub(r"<[^>]+>", "", entry.get("title", ""))).strip()
-        if title:
-            items.append({"source": source, "title": title, "link": entry.get("link", "")})
+        if not title:
+            continue
+        src = source
+        if source == "Haber" and " - " in title:
+            title, src = title.rsplit(" - ", 1)
+        items.append({"source": src.strip(), "title": title.strip(), "link": entry.get("link", "")})
     return items
 
 
@@ -127,24 +132,79 @@ def ask_gemini(prompt):
     return f"⚠️ Taslaklar yazılamadı ({last_err}). Gündem yukarıda."
 
 
-def send(text):
+def send(text, html_mode=False):
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    for i in range(0, len(text), 4000):  # Telegram sınırı 4096 karakter
-        r = requests.post(url, json={
-            "chat_id": TELEGRAM_CHAT_ID,
-            "text": text[i:i + 4000],
-            "disable_web_page_preview": True,
-        }, timeout=30)
+    # Telegram sınırı 4096 karakter: paragraf sınırlarından böl
+    chunks, cur = [], ""
+    for block in text.split("\n\n"):
+        if len(cur) + len(block) + 2 > 3900 and cur:
+            chunks.append(cur)
+            cur = ""
+        cur += block + "\n\n"
+    if cur.strip():
+        chunks.append(cur)
+    for chunk in chunks:
+        payload = {"chat_id": TELEGRAM_CHAT_ID, "text": chunk[:4000],
+                   "disable_web_page_preview": True}
+        if html_mode:
+            payload["parse_mode"] = "HTML"
+        r = requests.post(url, json=payload, timeout=30)
+        if r.status_code != 200 and html_mode:  # HTML bozulursa düz metin gönder
+            payload.pop("parse_mode")
+            r = requests.post(url, json=payload, timeout=30)
         r.raise_for_status()
+
+
+HEADLINE_PROMPT = """Aşağıdaki İngilizce haber başlıklarını Türkçe, kısa ve merak uyandıran
+başlıklara çevir. Tıklama tuzağı yapma, anlamı koru ama sıkıcı olmasın; Türk internet dili, en fazla 1 emoji.
+Her başlık en fazla 90 karakter. Sadece JSON dizi döndür, aynı sırada ve aynı sayıda:
+["başlık 1", "başlık 2", ...]
+
+Başlıklar:
+{titles}
+"""
+
+
+def turkish_headlines(items):
+    if not items:
+        return []
+    titles = "\n".join(f"{n+1}. {i['title']}" for n, i in enumerate(items))
+    raw = ask_gemini(HEADLINE_PROMPT.format(titles=titles))
+    try:
+        raw = raw[raw.index("["): raw.rindex("]") + 1]
+        out = json.loads(raw)
+        if isinstance(out, list) and len(out) == len(items):
+            return [str(x) for x in out]
+    except Exception as e:
+        print(f"[uyarı] Türkçe başlık çevirisi başarısız: {e}")
+    return [i["title"] for i in items]
+
+
+def section(emoji, name, items, heads):
+    if not items:
+        return ""
+    lines = [f"<b>{emoji} {name}</b>"]
+    for it, h in zip(items, heads):
+        lines.append(
+            f'▸ <a href="{html.escape(it["link"], quote=True)}">{html.escape(h)}</a>\n'
+            f'   <i>{html.escape(it["source"])}</i>'
+        )
+    return "\n".join(lines)
 
 
 def main():
     w40k, gaming, tech = collect()
 
-    digest = ["📰 GÜNÜN GÜNDEMİ", ""]
-    for i in w40k + gaming + tech:
-        digest.append(f"• [{i['source']}] {i['title']}\n  {i['link']}")
-    send("\n".join(digest))
+    all_items = w40k + gaming + tech
+    heads = turkish_headlines(all_items)
+    a, b = len(w40k), len(w40k) + len(gaming)
+    parts = [
+        "<b>☀️ GÜNAYDIN MERT — GÜNÜN GÜNDEMİ</b>",
+        section("⚔️", "WARHAMMER 40K", w40k, heads[:a]),
+        section("🎮", "OYUN", gaming, heads[a:b]),
+        section("🛡️", "SİBER GÜVENLİK / IT", tech, heads[b:]),
+    ]
+    send("\n\n".join(p for p in parts if p), html_mode=True)
 
     drafts = ask_gemini(PROMPT.format(w40k=fmt(w40k), gaming=fmt(gaming), tech=fmt(tech)))
     send("✍️ BUGÜNÜN TWEET TASLAKLARI\n\n" + drafts)
