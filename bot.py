@@ -11,8 +11,11 @@ import json
 import re
 import urllib.parse
 
+import functools
 import feedparser
 import requests
+
+print = functools.partial(print, flush=True)  # loglar anında görünsün
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
@@ -112,24 +115,37 @@ def fmt(items):
     return "\n".join(f"- [{i['source']}] {i['title']}" for i in items) or "- (bugün veri yok)"
 
 
+DEADLINE = time.time() + 6 * 60  # Gemini için toplam en fazla 6 dakika
+
+
 def ask_gemini(prompt):
     errors = []
     for model in GEMINI_MODELS:
+        if time.time() > DEADLINE:
+            print("[uyarı] Gemini süre sınırı doldu, vazgeçiliyor")
+            break
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        for attempt in range(3):
+        for attempt in range(2):
+            if time.time() > DEADLINE:
+                break
+            print(f"[bilgi] {model} deneniyor (deneme {attempt + 1})")
             try:
                 r = requests.post(
                     url,
                     headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
                     json={"contents": [{"parts": [{"text": prompt}]}],
                           "generationConfig": {"temperature": 1.0}},
-                    timeout=180,
+                    timeout=75,
                 )
                 if r.status_code == 404:
                     errors.append(f"{model}: model bulunamadı")
                     break  # sonraki modele geç
+                if r.status_code == 429 and "PerDay" in r.text:
+                    print(f"[uyarı] {model} günlük kota doldu, sonraki modele geçiliyor")
+                    errors.append(f"{model}: günlük kota")
+                    break
                 if r.status_code in (429, 500, 503):
-                    wait = 30 * (attempt + 1)
+                    wait = 30
                     print(f"[uyarı] {model} {r.status_code}, {wait}s bekleniyor: {r.text[:200]}")
                     errors.append(f"{model}: {r.status_code}")
                     time.sleep(wait)
